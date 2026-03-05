@@ -1,0 +1,87 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+: "${LINEAR_TOKEN:=${LINEAR_PAT:-}}"
+if [[ -z "${LINEAR_TOKEN:-}" ]]; then
+  echo "ERROR: Set LINEAR_TOKEN (or LINEAR_PAT) env var." >&2
+  exit 1
+fi
+
+API_URL="https://api.linear.app/graphql"
+
+gql() {
+  local query="$1"; shift || true
+  local variables_json="${1:-}"
+
+  local vnorm
+  if [[ -z "${variables_json}" ]]; then
+    vnorm='{}'
+  else
+    vnorm=$(printf '%s' "$variables_json" | jq -c .)
+  fi
+
+  local payload
+  payload=$(jq -cn --arg q "$query" --arg v "$vnorm" '{query:$q, variables: ($v|fromjson)}')
+
+  curl -sS "$API_URL" \
+    -H "Content-Type: application/json" \
+    -H "Authorization: $LINEAR_TOKEN" \
+    --data "$payload"
+}
+
+cmd="${1:-help}"; shift || true
+
+case "$cmd" in
+  whoami)
+    gql 'query { viewer { id name email } }' | jq -r '.data.viewer'
+    ;;
+
+  teams)
+    gql 'query { teams { nodes { id key name } } }' \
+      | jq -r '.data.teams.nodes[] | [.key,.name,.id] | @tsv'
+    ;;
+
+  projects)
+    gql 'query { projects { nodes { id name state lead { name } } } }' \
+      | jq -r '.data.projects.nodes[] | [.name,(.state//""),(.lead.name//""),.id] | @tsv'
+    ;;
+
+  issues)
+    search="${1:-}"; limit="${2:-20}"
+    vars=$(jq -cn --arg s "$search" --argjson l "$limit" '{filter:{}, first:$l, orderBy:updatedAt, query:$s}')
+    gql 'query($filter: IssueFilter, $first: Int, $orderBy: PaginationOrderBy, $query: String){
+      issues(filter:$filter, first:$first, orderBy:$orderBy, query:$query){
+        nodes{ id identifier title state{ name } assignee{ name } url }
+      }
+    }' "$vars" | jq -r '.data.issues.nodes[] | [.identifier,.title,(.state.name//""),(.assignee.name//""),.url] | @tsv'
+    ;;
+
+  create-issue)
+    team_key="${1:?TEAM_KEY required}"; title="${2:?Title required}"; desc="${3:-}"; project_id="${4:-}"
+
+    team_id=$(gql 'query { teams { nodes { id key } } }' | jq -r --arg key "$team_key" '.data.teams.nodes[] | select(.key==$key) | .id')
+
+    vars=$(jq -cn --arg tid "$team_id" --arg t "$title" --arg d "$desc" --arg pid "$project_id" '
+      { input: ( {teamId:$tid, title:$t, description:$d} + (if (($pid|length) > 0) then {projectId:$pid} else {} end) ) }
+    ')
+
+    gql 'mutation($input: IssueCreateInput!){ issueCreate(input:$input){ success issue{ id identifier title url } } }' "$vars" \
+      | jq -r '.data.issueCreate.issue'
+    ;;
+
+  help|*)
+    cat <<'USAGE'
+linearctl - tiny Linear CLI (GraphQL via curl)
+
+Auth:
+  export LINEAR_TOKEN=...   (or set LINEAR_PAT)
+
+Commands:
+  whoami
+  teams
+  projects
+  issues ["search text"] [limit]
+  create-issue TEAM_KEY "Title" "Description" [projectId]
+USAGE
+    ;;
+esac
